@@ -1,0 +1,104 @@
+import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
+
+const db = new DatabaseSync(process.env.CATALOG_DB || '/data/musicbrainz.sqlite', { readOnly: true });
+if (db.prepare('PRAGMA user_version').get().user_version !== 1) throw new Error('Importa el catálogo antes de iniciar la API.');
+
+const joinRelease = `SELECT r.*, a.name AS artist_name, g.gid AS album_gid, k.name AS kind,
+  p.name AS packaging_name, lan.code AS language_code FROM release r
+  JOIN artist_credit a ON a.id=r.artist JOIN release_group g ON g.id=r.album
+  LEFT JOIN release_group_primary_type k ON k.id=g.kind
+  LEFT JOIN release_packaging p ON p.id=r.packaging LEFT JOIN language lan ON lan.id=r.language`;
+const releaseById = db.prepare(`${joinRelease} WHERE r.gid=?`);
+const groupById = db.prepare(`SELECT g.id, g.gid, k.name AS kind FROM release_group g
+  LEFT JOIN release_group_primary_type k ON k.id=g.kind WHERE g.gid=?`);
+const releaseDates = db.prepare(`SELECT c.year, c.month, c.day, i.code FROM release_country c
+  LEFT JOIN iso_3166_1 i ON i.area=c.area WHERE c.release=?
+  UNION ALL SELECT year, month, day, NULL FROM release_unknown_country WHERE release=?
+  ORDER BY year NULLS LAST, month NULLS LAST, day NULLS LAST, code LIMIT 1`);
+const albumYear = db.prepare(`SELECT MIN(year) AS year FROM (
+  SELECT MIN(c.year) AS year FROM release r JOIN release_country c ON c.release=r.id WHERE r.album=?
+  UNION ALL SELECT MIN(c.year) FROM release r JOIN release_unknown_country c ON c.release=r.id WHERE r.album=?)`);
+const mediums = db.prepare(`SELECT m.id, f.name AS format FROM medium m LEFT JOIN medium_format f ON f.id=m.format
+  WHERE m.release=? ORDER BY m.position`);
+const tracks = db.prepare('SELECT title, length FROM track WHERE medium=? ORDER BY position LIMIT 500');
+const labels = db.prepare(`SELECT rl.catalog AS 'catalog-number', l.name FROM release_label rl
+  LEFT JOIN label l ON l.id=rl.label WHERE rl.release=? ORDER BY rl.rowid`);
+
+const fold = (text) => (typeof text === 'string' ? text.slice(0, 250).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim() : '');
+const formatDate = ({ year, month, day } = {}) => year ? String(year).padStart(4, '0') +
+  (month ? '-' + String(month).padStart(2, '0') + (day ? '-' + String(day).padStart(2, '0') : '') : '') : undefined;
+
+function releaseGroup(album, gid, kind, requestYears) {
+  if (!requestYears.has(album)) requestYears.set(album, albumYear.get(album, album).year);
+  return { id: gid, 'primary-type': kind ?? undefined, 'first-release-date': formatDate({ year: requestYears.get(album) }) };
+}
+
+function releaseResult(row, includeTracks, requestYears) {
+  const date = releaseDates.get(row.id, row.id);
+  const media = mediums.all(row.id).map(({ id, format }) => ({ format: format ?? undefined,
+    ...(includeTracks && { tracks: tracks.all(id) }),
+  }));
+  return { id: row.gid, title: row.title, date: formatDate(date), country: date?.code ?? undefined,
+    'artist-credit': [{ name: row.artist_name }], 'release-group': releaseGroup(row.album, row.album_gid, row.kind, requestYears),
+    'text-representation': { language: row.language_code ?? undefined }, 'media-count': media.length, media,
+    barcode: row.barcode ?? undefined, packaging: row.packaging_name ?? undefined, disambiguation: row.variant || undefined,
+    'label-info': labels.all(row.id).map(({ name, 'catalog-number': catalog }) => ({
+      label: name ? { name } : undefined, 'catalog-number': catalog ?? undefined,
+    })),
+  };
+}
+
+function findReleases(input, requestYears = new Map()) {
+  const barcode = fold(input.barcode).replace(/[\s-]/g, '');
+  const catalog = fold(input.catalog).replace(/[^\p{L}\p{N}]/gu, '');
+  const title = fold(input.title) || fold(input.text);
+  const artist = fold(input.artist);
+  let rows;
+  if (barcode) {
+    const alternate = /^\d{12}$/.test(barcode) ? '0' + barcode : /^0\d{12}$/.test(barcode) ? barcode.slice(1) : barcode;
+    rows = db.prepare(`${joinRelease} WHERE r.barcode IN (?,?) ORDER BY r.id LIMIT 20`).all(barcode, alternate);
+  } else if (catalog) {
+    rows = db.prepare(`${joinRelease} WHERE r.id IN (SELECT release FROM release_label WHERE search_key=?)
+      AND (?='' OR r.search_key=?) AND (?='' OR a.search_key=?) ORDER BY r.id LIMIT 20`).all(catalog, title, title, artist, artist);
+  } else if (title) {
+    rows = db.prepare(`${joinRelease} WHERE r.search_key=? AND (?='' OR a.search_key=?) ORDER BY r.id LIMIT 20`).all(title, artist, artist);
+    if (!rows.length && title.length >= 2) {
+      rows = db.prepare(`${joinRelease} WHERE r.search_key>=? AND r.search_key<? AND (?='' OR a.search_key=?)
+        ORDER BY r.search_key, r.artist LIMIT 20`).all(title, title + '\u{10ffff}', artist, artist);
+    }
+  } else if (artist) {
+    rows = db.prepare(`${joinRelease} WHERE a.search_key=? LIMIT 20`).all(artist);
+  } else return [];
+  return rows.map((row) => releaseResult(row, false, requestYears));
+}
+
+function send(response, status, data) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(data));
+}
+
+const server = createServer({ requestTimeout: 15000 }, (request, response) => {
+  try {
+    const url = new URL(request.url, 'http://localhost');
+    if (request.method !== 'GET') return send(response, 405, { error: 'Método no permitido' });
+    if (url.pathname === '/health') return send(response, 200, { ok: true, catalog: 'musicbrainz-cc0' });
+    if (url.pathname === '/catalog/releases') return send(response, 200, { releases: findReleases(Object.fromEntries(url.searchParams)) });
+    const lookup = url.pathname.match(/^\/catalog\/(release|release-group)\/([a-f0-9-]{36})$/i);
+    if (!lookup) return send(response, 404, { error: 'Ruta desconocida' });
+    const [, type, id] = lookup;
+    if (type === 'release-group') {
+      const row = groupById.get(id.toLowerCase());
+      return row ? send(response, 200, releaseGroup(row.id, row.gid, row.kind, new Map())) : send(response, 404, { error: 'Álbum no encontrado' });
+    }
+    const row = releaseById.get(id.toLowerCase());
+    return row ? send(response, 200, releaseResult(row, (url.searchParams.get('inc') || '').split(' ').includes('recordings'), new Map())) :
+      send(response, 404, { error: 'Edición no encontrada' });
+  } catch (error) {
+    console.error(error.message);
+    send(response, 500, { error: 'No se pudo consultar el catálogo' });
+  }
+});
+server.listen(Number(process.env.PORT || 8787), process.env.CATALOG_HOST || '127.0.0.1', () => {
+  console.log(`Catálogo Otra Vuelta en el puerto ${server.address().port}`);
+});
