@@ -28,6 +28,29 @@ const labels = db.prepare(`SELECT rl.catalog AS 'catalog-number', l.name FROM re
 const fold = (text) => (typeof text === 'string' ? text.slice(0, 250).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim() : '');
 const titleWords = (key) => key.replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 db.function('title_words', { deterministic: true }, titleWords);
+
+function titleDistance(key, title, limit) {
+  const candidate = titleWords(key);
+  if (Math.abs(candidate.length - title.length) > limit ||
+      String(candidate.match(/\p{N}+/gu)) !== String(title.match(/\p{N}+/gu))) return null;
+
+  let previous = Array.from({ length: title.length + 1 }, (_, index) => index);
+  let current = new Array(title.length + 1);
+  for (let row = 1; row <= candidate.length; row++) {
+    current[0] = row;
+    let best = row;
+    for (let column = 1; column <= title.length; column++) {
+      current[column] = Math.min(previous[column] + 1, current[column - 1] + 1,
+        previous[column - 1] + Number(candidate[row - 1] !== title[column - 1]));
+      best = Math.min(best, current[column]);
+    }
+    if (best > limit) return null;
+    [previous, current] = [current, previous];
+  }
+  return previous[title.length] <= limit ? previous[title.length] : null;
+}
+
+db.function('title_distance', { deterministic: true }, titleDistance);
 const formatDate = ({ year, month, day } = {}) => year ? String(year).padStart(4, '0') +
   (month ? '-' + String(month).padStart(2, '0') + (day ? '-' + String(day).padStart(2, '0') : '') : '') : undefined;
 
@@ -64,17 +87,21 @@ function findReleases(input, requestYears = new Map()) {
     rows = db.prepare(`${joinRelease} WHERE r.id IN (SELECT release FROM release_label WHERE search_key=?)
       AND (?='' OR r.search_key=?) AND (?='' OR a.search_key=?) ORDER BY r.id LIMIT 20`).all(catalog, title, title, artist, artist);
   } else if (title) {
+    const words = artist ? titleWords(title) : '';
     rows = db.prepare(`${joinRelease} WHERE r.search_key=? AND (?='' OR a.search_key=?) ORDER BY r.id LIMIT 20`).all(title, artist, artist);
-    if (!rows.length && artist) {
-      const words = titleWords(title);
-      if (words) {
-        rows = db.prepare(`${joinRelease} WHERE r.artist IN (SELECT id FROM artist_credit WHERE search_key=?)
-          AND title_words(r.search_key)=? ORDER BY r.id LIMIT 20`).all(artist, words);
-      }
+    if (!rows.length && words) {
+      rows = db.prepare(`${joinRelease} WHERE r.artist IN (SELECT id FROM artist_credit WHERE search_key=?)
+        AND title_words(r.search_key)=? ORDER BY r.id LIMIT 20`).all(artist, words);
     }
     if (!rows.length && title.length >= 2) {
       rows = db.prepare(`${joinRelease} WHERE r.search_key>=? AND r.search_key<? AND (?='' OR a.search_key=?)
         ORDER BY r.search_key, r.artist LIMIT 20`).all(title, title + '\u{10ffff}', artist, artist);
+    }
+    if (!rows.length && words.length >= 5) {
+      const limit = words.length >= 10 ? 2 : 1;
+      rows = db.prepare(`${joinRelease} WHERE r.artist IN (SELECT id FROM artist_credit WHERE search_key=?)
+        AND title_distance(r.search_key, ?, ?) IS NOT NULL
+        ORDER BY title_distance(r.search_key, ?, ?), r.id LIMIT 20`).all(artist, words, limit, words, limit);
     }
   } else if (artist) {
     rows = db.prepare(`${joinRelease} WHERE a.search_key=? LIMIT 20`).all(artist);
