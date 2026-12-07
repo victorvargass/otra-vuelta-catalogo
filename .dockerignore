@@ -1,0 +1,5 @@
+**
+!server/
+!server/catalog-service.mjs
+!server/import-catalog.py
+!server/refresh-catalog.sh
