@@ -26,6 +26,8 @@ const labels = db.prepare(`SELECT rl.catalog AS 'catalog-number', l.name FROM re
   LEFT JOIN label l ON l.id=rl.label WHERE rl.release=? ORDER BY rl.rowid`);
 
 const fold = (text) => (typeof text === 'string' ? text.slice(0, 250).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim() : '');
+const titleWords = (key) => key.replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+db.function('title_words', { deterministic: true }, titleWords);
 const formatDate = ({ year, month, day } = {}) => year ? String(year).padStart(4, '0') +
   (month ? '-' + String(month).padStart(2, '0') + (day ? '-' + String(day).padStart(2, '0') : '') : '') : undefined;
 
@@ -63,6 +65,13 @@ function findReleases(input, requestYears = new Map()) {
       AND (?='' OR r.search_key=?) AND (?='' OR a.search_key=?) ORDER BY r.id LIMIT 20`).all(catalog, title, title, artist, artist);
   } else if (title) {
     rows = db.prepare(`${joinRelease} WHERE r.search_key=? AND (?='' OR a.search_key=?) ORDER BY r.id LIMIT 20`).all(title, artist, artist);
+    if (!rows.length && artist) {
+      const words = titleWords(title);
+      if (words) {
+        rows = db.prepare(`${joinRelease} WHERE r.artist IN (SELECT id FROM artist_credit WHERE search_key=?)
+          AND title_words(r.search_key)=? ORDER BY r.id LIMIT 20`).all(artist, words);
+      }
+    }
     if (!rows.length && title.length >= 2) {
       rows = db.prepare(`${joinRelease} WHERE r.search_key>=? AND r.search_key<? AND (?='' OR a.search_key=?)
         ORDER BY r.search_key, r.artist LIMIT 20`).all(title, title + '\u{10ffff}', artist, artist);
