@@ -114,10 +114,82 @@ function send(response, status, data) {
   response.end(JSON.stringify(data));
 }
 
-const server = createServer({ requestTimeout: 15000 }, (request, response) => {
+const discogsToken = process.env.DISCOGS_TOKEN?.trim();
+const discogsAgent = `OtraVuelta/1.4.7 (+https://github.com/victorvargass/otra-vuelta-catalogo)`;
+let discogsNextRequest = 0;
+let discogsConnection;
+
+async function discogsRequest(path) {
+  const now = Date.now();
+  if (discogsNextRequest > now + 1800) return { status: 429 };
+  const start = Math.max(now, discogsNextRequest);
+  discogsNextRequest = start + 1500;
+  if (start > now) await new Promise((resolve) => setTimeout(resolve, start - now));
+  const response = await fetch(`https://api.discogs.com${path}`, {
+    headers: { Authorization: `Discogs token=${discogsToken}`, 'User-Agent': discogsAgent },
+    redirect: 'error', signal: AbortSignal.timeout(6000),
+  });
+  if (response.status === 429) {
+    const retryAfter = Number(response.headers.get('retry-after')) || 60;
+    discogsNextRequest = Math.max(discogsNextRequest, Date.now() + retryAfter * 1000);
+  }
+  return { status: response.status, data: response.ok && path !== '/oauth/identity' ? await response.json() : undefined };
+}
+
+function discogsPreview(value) {
+  if (typeof value !== 'string') return undefined;
+  const url = URL.parse(value);
+  if (url?.protocol === 'https:' && ['i.discogs.com', 'img.discogs.com'].includes(url.hostname) && !url.username && !url.password) return value;
+}
+
+async function handleDiscogs(url, response) {
+  const checking = url.pathname === '/discogs-status';
+  if (!discogsToken) return send(response, 200, checking ? { connected: false } : []);
+  if (checking && discogsConnection?.until > Date.now()) return send(response, 200, { connected: discogsConnection.connected });
+
+  const get = (key) => url.searchParams.get(key)?.trim().slice(0, 150);
+  const barcode = get('barcode')?.replace(/[\s-]/g, '');
+  const catalog = get('catalog');
+  const title = get('title');
+  const artist = get('artist');
+  const text = get('text');
+  const query = new URLSearchParams({ type: 'release', per_page: '15' });
+  if (barcode) query.set('barcode', barcode);
+  else {
+    if (catalog) query.set('catno', catalog);
+    if (title) query.set('release_title', title);
+    if (artist) query.set('artist', artist);
+    if (text) query.set('q', text);
+  }
+  if (!checking && query.size === 2) return send(response, 200, []);
+
+  try {
+    const { status, data } = await discogsRequest(checking ? '/oauth/identity' : '/database/search?' + query);
+    if (checking && [200, 401, 403].includes(status)) {
+      discogsConnection = { connected: status === 200, until: Date.now() + 60_000 };
+      return send(response, 200, { connected: discogsConnection.connected });
+    }
+    if (status === 429) return send(response, 429, { error: 'Discogs está limitando las consultas. Intenta en un momento.' });
+    if (status !== 200) return send(response, 502, { error: 'Discogs no pudo completar la consulta.' });
+    const matches = (data?.results ?? []).filter((item) => Number.isSafeInteger(item.id)).map((item) => {
+      const [releaseArtist, ...words] = (item.title ?? '').split(' - ');
+      return { title: words.length ? words.join(' - ') : releaseArtist, artist: words.length ? releaseArtist : undefined,
+        editionYear: item.year, country: item.country, label: item.label?.[0], catalog: item.catno, barcode: item.barcode?.[0],
+        format: item.format?.[0], genre: item.genre?.join(', '), style: item.style?.join(', '),
+        previewCover: discogsPreview(item.thumb) ?? discogsPreview(item.cover_image),
+        editionId: String(item.id), source: 'Discogs', sourceUrl: `https://www.discogs.com/release/${item.id}` };
+    });
+    return send(response, 200, matches);
+  } catch {
+    return send(response, 502, { error: 'No se pudo consultar Discogs.' });
+  }
+}
+
+const server = createServer({ requestTimeout: 15000 }, async (request, response) => {
   try {
     const url = new URL(request.url, 'http://localhost');
     if (request.method !== 'GET') return send(response, 405, { error: 'Método no permitido' });
+    if (url.pathname === '/discogs-status' || url.pathname === '/discogs-search') return await handleDiscogs(url, response);
     if (url.pathname === '/health') return send(response, 200, { ok: true, catalog: 'musicbrainz-cc0' });
     if (url.pathname === '/catalog/releases') return send(response, 200, { releases: findReleases(Object.fromEntries(url.searchParams)) });
     const lookup = url.pathname.match(/^\/catalog\/(release|release-group)\/([a-f0-9-]{36})$/i);
@@ -138,3 +210,4 @@ const server = createServer({ requestTimeout: 15000 }, (request, response) => {
 server.listen(Number(process.env.PORT || 8787), process.env.CATALOG_HOST || '127.0.0.1', () => {
   console.log(`Catálogo Otra Vuelta en el puerto ${server.address().port}`);
 });
+
